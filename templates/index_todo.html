@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <title>Ollama Chat + Image + Schedule</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto;
+           margin: 24px; max-width: 880px; }
+    .row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+    .chat { border: 1px solid #ddd; border-radius: 10px; padding: 12px; min-height: 220px;}
+    .bubble { padding: 10px 12px; border-radius: 10px; margin: 6px 0; white-space: pre-wrap; }
+    .user { background: rgba(0,120,255,.08); }
+    .assistant { background: rgba(0,0,0,.05); }
+    .blocked { background: rgba(255,50,50,.1); color: #d32f2f; border: 1px solid rgba(255,50,50,.3); }
+    textarea { width: 100%; min-height: 100px; }
+    input, button, select, textarea { font-size: 16px; }
+    button { padding: 8px 14px; border-radius: 8px; cursor: pointer; }
+    .small { font-size: 12px; opacity: .7; }
+    .muted { opacity: .6; }
+    .toolbar { display: flex; gap: 10px; align-items: center; }
+    .spinner { display: inline-block; width: 10px; height: 10px; border: 2px solid currentColor;
+               border-right-color: transparent; border-radius: 50%; animation: s .8s linear infinite; }
+    img.generated { max-width: 100%; border-radius: 10px; margin-top: 6px; display: block; }
+    @keyframes s { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <h1>💬 Chat + 🎨 Image + 📅 Schedule</h1>
+
+  <div class="toolbar">
+    <label>Model:
+      <input id="model" value="gemma3:4b" />
+    </label>
+    <span class="small muted">일정 추가/조회, 이미지 생성, 일반 대화</span>
+  </div>
+
+  <div class="chat" id="chat"></div>
+
+  <div style="margin-top:12px">
+    <label for="prompt">Message</label>
+    <textarea id="prompt" placeholder="메시지를 입력하세요
+
+예시:
+• 내일 오후 3시 회의
+• 내 일정 보여줘
+• 귀여운 고양이 그려줘
+
+Shift+Enter로 줄바꿈, Enter로 전송"></textarea>
+    <div class="row" style="margin-top:8px">
+      <div class="small muted">일정 관리, 이미지 생성, AI 대화</div>
+      <div>
+        <button id="send">Send</button>
+        <button id="clear" title="대화 초기화">Clear</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const chatDiv = $("chat");
+    const modelInput = $("model");
+    const promptTA = $("prompt");
+    const sendBtn = $("send");
+    const clearBtn = $("clear");
+
+    const history = [];
+
+    function addBubble(role, text = "", attachId = null) {
+      const div = document.createElement("div");
+      div.className = `bubble ${role}`;
+      if (attachId) div.dataset.attachId = attachId;
+      div.textContent = text;
+      chatDiv.appendChild(div);
+      chatDiv.scrollTop = chatDiv.scrollHeight;
+      return div;
+    }
+
+    function updateAttachedBubble(attachId, appendText) {
+      const node = [...chatDiv.querySelectorAll(".bubble")]
+        .find(n => n.dataset.attachId === attachId);
+      if (node) {
+        node.textContent += appendText;
+        chatDiv.scrollTop = chatDiv.scrollHeight;
+      }
+    }
+
+    function appendImage(url) {
+      const div = document.createElement("div");
+      div.className = "bubble assistant";
+      const img = document.createElement("img");
+      img.src = url.startsWith("http") ? url : `http://192.168.24.101:8188${url}`;
+      img.className = "generated";
+      div.appendChild(img);
+      chatDiv.appendChild(div);
+      chatDiv.scrollTop = chatDiv.scrollHeight;
+    }
+
+    function appendBlockedMessage(message) {
+      const div = document.createElement("div");
+      div.className = "bubble blocked";
+      div.innerHTML = `🚫 ${message}`;
+      chatDiv.appendChild(div);
+      chatDiv.scrollTop = chatDiv.scrollHeight;
+    }
+
+    function setSending(isSending) {
+      sendBtn.disabled = isSending;
+      modelInput.disabled = isSending;
+      promptTA.disabled = isSending;
+      sendBtn.innerHTML = isSending ? `<span class="spinner"></span> Sending` : `Send`;
+    }
+
+    async function sendMessage() {
+      const content = promptTA.value.trim();
+      if (!content) return;
+      promptTA.value = "";
+
+      addBubble("user", content);
+      history.push({ role: "user", content });
+
+      const attachId = String(Date.now());
+      addBubble("assistant", "", attachId);
+
+      setSending(true);
+
+      try {
+        const resp = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: modelInput.value || "gemma3:4b",
+            messages: history,
+          }),
+        });
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let assistantAccum = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+
+          for (const line of chunk.split("\n")) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+
+            try {
+              const obj = JSON.parse(trimmed);
+
+              // ✅ 일정/일반 응답 텍스트
+              if (obj.content) {
+                assistantAccum += obj.content;
+                updateAttachedBubble(attachId, obj.content);
+              }
+
+              // Ollama 스트리밍 응답
+              if (obj.message?.content) {
+                assistantAccum += obj.message.content;
+                updateAttachedBubble(attachId, obj.message.content);
+              }
+
+              // 이미지 URL
+              if (obj.image_url) {
+                if (obj.image_url.startsWith("[차단됨]")) {
+                  const emptyBubble = [...chatDiv.querySelectorAll(".bubble")]
+                    .find(n => n.dataset.attachId === attachId);
+                  if (emptyBubble) emptyBubble.remove();
+                  
+                  appendBlockedMessage(obj.image_url.replace("[차단됨]", "").trim());
+                } else {
+                  appendImage(obj.image_url);
+                }
+              }
+
+              // 완료
+              if (obj.done) {
+                if (assistantAccum) {
+                  history.push({ role: "assistant", content: assistantAccum });
+                }
+              }
+            } catch (e) {
+              // JSON 파싱 실패 무시
+              console.log("Parse error:", e);
+            }
+          }
+        }
+
+        // 응답이 있으면 히스토리에 추가
+        if (assistantAccum && !history.at(-1)?.content) {
+          history.push({ role: "assistant", content: assistantAccum });
+        }
+
+        // 빈 버블 제거
+        const emptyBubble = [...chatDiv.querySelectorAll(".bubble")]
+          .find(n => n.dataset.attachId === attachId && n.textContent === "");
+        if (emptyBubble) emptyBubble.remove();
+
+      } catch (e) {
+        updateAttachedBubble(attachId, "\n[에러] 응답 실패");
+        console.error(e);
+      } finally {
+        setSending(false);
+      }
+    }
+
+    // Enter = 전송
+    promptTA.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+
+    sendBtn.addEventListener("click", sendMessage);
+
+    clearBtn.addEventListener("click", () => {
+      chatDiv.innerHTML = "";
+      history.length = 0;
+    });
+  </script>
+</body>
+</html>
